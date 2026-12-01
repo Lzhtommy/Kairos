@@ -183,7 +183,9 @@ def run_report(db: Session, report: ResearchReport) -> None:
     industry = info.industry if info else report.industry
     report.name, report.industry = name, industry
 
-    raw, sources = fetch_all(db, report.code, progress)
+    data_only = report.mode == "data"
+    # 纯数据版不写原始数据缓存：每只约 1.7MB，全市场会让库涨约 10GB
+    raw, sources = fetch_all(db, report.code, progress, write_cache=not data_only)
     csrc_industry = ((raw.get("profile") or [{}])[0] or {}).get("所属行业")
     if is_financial(industry, csrc_industry):
         raise ValueError(f"金融类股票（{csrc_industry or industry}）暂不支持")
@@ -195,10 +197,14 @@ def run_report(db: Session, report: ResearchReport) -> None:
     dataset = build_facts(raw, valuation_inputs(db, report.code, industry), name)
     result = score(dataset)
 
-    periodic, periodic_sources, periodic_tokens = periodic_insights(db, report.code, progress)
-    sources = sources + periodic_sources
+    if data_only:  # 定期报告深读离不开 LLM
+        periodic, periodic_tokens = None, 0
+    else:
+        periodic, periodic_sources, periodic_tokens = periodic_insights(db, report.code, progress)
+        sources = sources + periodic_sources
 
-    sections, tokens = write_sections(dataset, result, name, report.code, progress, periodic=periodic)
+    sections, tokens = write_sections(dataset, result, name, report.code, progress, periodic=periodic,
+                                      use_llm=not data_only)
     tokens += periodic_tokens
 
     report.data_as_of = dataset["data_as_of"]
@@ -218,6 +224,7 @@ def run_report(db: Session, report: ResearchReport) -> None:
         "total_score": report.total_score, "grade": report.grade, "coverage": report.coverage,
         "sub_scores": report.sub_scores, "red_flags": report.red_flags, "sections": sections,
         "sources": sources, "scoring_version": report.scoring_version, "facts": dataset["facts"],
+        "mode": report.mode,
     })
     report.status = "done"
     report.progress = "完成"

@@ -37,6 +37,9 @@ async def lifespan(_app: FastAPI):
         user_cols = {c["name"] for c in inspect(engine).get_columns("users")}
         if "is_admin" not in user_cols:
             conn.execute(text("ALTER TABLE users ADD COLUMN is_admin BOOLEAN NOT NULL DEFAULT 0"))
+        report_cols = {c["name"] for c in inspect(engine).get_columns("research_reports")}
+        if "mode" not in report_cols:
+            conn.execute(text("ALTER TABLE research_reports ADD COLUMN mode VARCHAR(8) NOT NULL DEFAULT 'ai'"))
         conn.commit()
 
     from app.jobs.agent import (

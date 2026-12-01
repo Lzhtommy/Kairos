@@ -554,25 +554,40 @@ def _short_history(facts: dict) -> bool:
 # ---------------------------------------------------------------- 主入口
 
 
-def _fallback_observations(result: dict) -> list[str]:
+def _fallback_observations(result: dict, tracking: list[dict]) -> list[str]:
+    """规则摘要：纯数据版的核心观察，也是 LLM 失败时的兜底。数字全部来自评分结果与跟踪项。"""
+    out: list[str] = []
+    total, grade = result["total_score"], result["grade"]
+    parts = []
+    if total is not None:
+        parts.append(f"基本面总分 {total}" + (f"，评级 {grade}" if grade else "，数据覆盖不足暂不评级"))
     dims = [(k, d) for k, d in result["sub_scores"].items() if d["score"] is not None and k != "events"]
-    if not dims:
-        return []
-    ranked = sorted(dims, key=lambda kd: kd[1]["score"] / kd[1]["max"], reverse=True)
-    out = [f"{DIMENSION_LABELS[k]}得分 {d['score']}/{d['max']}，为相对优势维度。" for k, d in ranked[:2]]
-    k, d = ranked[-1]
-    out.append(f"{DIMENSION_LABELS[k]}得分 {d['score']}/{d['max']}，为相对薄弱维度。")
+    if len(dims) >= 2:
+        ranked = sorted(dims, key=lambda kd: kd[1]["score"] / kd[1]["max"], reverse=True)
+        (bk, bd), (wk, wd) = ranked[0], ranked[-1]
+        parts.append(f"各维度中{DIMENSION_LABELS[bk]}得分率最高（{bd['score']}/{bd['max']}），"
+                     f"{DIMENSION_LABELS[wk]}最低（{wd['score']}/{wd['max']}）")
+    if parts:
+        out.append("；".join(parts) + "。")
+    flags = result["red_flags"]
+    out.append(f"触发 {len(flags)} 项排雷：{'、'.join(f['label'] for f in flags[:4])}。" if flags else "未触发排雷项。")
+    watch = next((t for t in tracking if t["kind"] == "metric"), None)
+    if watch:
+        value = f" {watch['value']}" if watch["value"] else ""
+        out.append(f"待跟踪：{watch['label']}{value}，{watch['note'].rstrip('。')}。")
     return out
 
 
 def write_sections(
-    dataset: dict, result: dict, name: str, code: str, progress=None, periodic: dict | None = None
+    dataset: dict, result: dict, name: str, code: str, progress=None, periodic: dict | None = None,
+    use_llm: bool = True,
 ) -> tuple[list[dict], int]:
-    """periodic：定期报告深读结果（research_annual.merge_extracts 输出），可为 None。"""
+    """periodic：定期报告深读结果（research_annual.merge_extracts 输出），可为 None。
+    use_llm=False（纯数据版）：只出表格 / 列表 / 规则摘要，不调 LLM。"""
     facts = dataset["facts"]
     sections: list[dict] = []
     tokens = 0
-    use_llm = llm_enabled()
+    use_llm = use_llm and llm_enabled()
     llm_keys = [k for k, *_ in SECTIONS]
 
     for i, (key, title, metric_keys, groups) in enumerate(SECTIONS, 1):
@@ -640,7 +655,7 @@ def write_sections(
                 + ("自身估值历史不足 2 年，不要写「历史高位 / 低位」。" if _short_history(facts) else "")
                 + "输出 JSON：{\"observations\": [\"…\", \"…\", \"…\"]}"
             )
-            observations = _fallback_observations(result)
+            observations = _fallback_observations(result, build_tracking(dataset, result, periodic))
             if use_llm:
                 try:
                     allowed = allowed_numbers(facts, [flags, watch, _score_block(result), str(result["total_score"])] + extra)
@@ -834,7 +849,7 @@ def render_markdown(report: dict) -> str:
             out.append("")
         if sec.get("md"):
             out.append(sec["md"])
-        elif sec["key"] != "events":
+        elif sec["key"] != "events" and report.get("mode") != "data":
             out.append("_AI 解读不可用_")
         if sec.get("warning"):
             out += ["", f"> ⚠ {sec['warning']}"]

@@ -25,6 +25,8 @@ class ResearchReport(Base):
     name: Mapped[str] = mapped_column(String(64), default="")
     industry: Mapped[str] = mapped_column(String(64), default="—")
     status: Mapped[str] = mapped_column(String(16), default="queued", index=True)  # queued/running/done/failed
+    # ai = 大模型撰写正文 + 定期报告深读；data = 纯数据版（评分 / 表格 / 规则摘要，不调 LLM，支持全市场）
+    mode: Mapped[str] = mapped_column(String(8), default="ai", server_default="ai")
     progress: Mapped[str] = mapped_column(String(64), default="")
     created_by: Mapped[int | None] = mapped_column(Integer, nullable=True)
     data_as_of: Mapped[str | None] = mapped_column(String(16), nullable=True)  # 最新报告期 YYYY-MM-DD

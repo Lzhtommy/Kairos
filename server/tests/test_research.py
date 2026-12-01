@@ -338,7 +338,7 @@ def test_run_report_end_to_end(db, stocks, monkeypatch):
     monkeypatch.setattr(settings, "deepseek_api_key", "")
     raw = make_raw(notices=["关于回购公司股份的进展公告"])
     sources = [{"key": k, "label": k, "fetched_at": None, "status": "ok"} for k in raw]
-    monkeypatch.setattr(research_service, "fetch_all", lambda _db, _code, _p=None: (raw, sources))
+    monkeypatch.setattr(research_service, "fetch_all", lambda _db, _code, _p=None, **_kw: (raw, sources))
     first = date(2025, 1, 1)
     for i in range(130):
         db.add(DailyBasic(code="600519", trade_date=first + timedelta(days=i), close=10, suspended=False,
@@ -389,7 +389,7 @@ def test_run_report_rejects_financial_by_csrc_industry(db, monkeypatch):
     db.commit()
     raw = make_raw()
     raw["profile"] = [{"所属行业": "货币金融服务"}]
-    monkeypatch.setattr(research_service, "fetch_all", lambda _db, _code, _p=None: (raw, []))
+    monkeypatch.setattr(research_service, "fetch_all", lambda _db, _code, _p=None, **_kw: (raw, []))
     r = ResearchReport(code="000001", status="running")
     db.add(r)
     db.commit()
@@ -420,7 +420,7 @@ def test_run_report_with_periodic_insights(db, stocks, monkeypatch):
 
     monkeypatch.setattr(settings, "deepseek_api_key", "test-key")
     monkeypatch.setattr(settings, "ai_provider", "deepseek")
-    monkeypatch.setattr(research_service, "fetch_all", lambda _db, _code, _p=None: (make_raw(), []))
+    monkeypatch.setattr(research_service, "fetch_all", lambda _db, _code, _p=None, **_kw: (make_raw(), []))
 
     # 4–8 月场景：2025 年报 + 2026 一季报；半年报 / 三季报都是旧的
     metas = {"annual": _meta("annual", 2025, "A25"), "semi": _meta("semi", 2025, "S25"),
@@ -514,6 +514,103 @@ def test_periodic_skipped_without_llm(db, monkeypatch):
     insights, sources, tokens = research_service.periodic_insights(db, "600519", lambda _t: None)
     assert insights is None and tokens == 0 and sources[0]["status"] == "failed"
 
+
+
+# ---------------------------------------------------------------- 纯数据版 / 全市场批量
+
+
+def test_data_mode_never_calls_llm(db, stocks, monkeypatch):
+    from app.services import research_writer
+
+    monkeypatch.setattr(settings, "deepseek_api_key", "test-key")
+    monkeypatch.setattr(settings, "ai_provider", "deepseek")
+    seen: dict = {}
+
+    def fake_fetch(_db, _code, _p=None, write_cache=True):
+        seen["write_cache"] = write_cache
+        return make_raw(), []
+
+    def boom(*_a, **_k):
+        raise AssertionError("纯数据版不该调 LLM / 查定期报告")
+
+    monkeypatch.setattr(research_service, "fetch_all", fake_fetch)
+    monkeypatch.setattr(research_service, "periodic_insights", boom)
+    monkeypatch.setattr(research_writer, "_chat_json", boom)
+    r = ResearchReport(code="600519", status="running", mode="data")
+    db.add(r)
+    db.commit()
+    research_service.run_report(db, r)
+
+    assert r.status == "done" and r.llm_model is None and r.llm_tokens == 0
+    assert seen["write_cache"] is False
+    assert not any(s["ai"] for s in r.sections)
+    assert r.sections[0]["observations"][0].startswith("基本面总分")  # 规则摘要
+    assert "AI 解读不可用" not in r.content_md
+
+
+def test_generate_all_market_data_mode(db, stocks):
+    db.add_all([
+        StockInfo(code="000858", name="五粮液", market="SZ", industry="白酒"),
+        StockInfo(code="000568", name="泸州老窖", market="SZ", industry="白酒"),
+        StockInfo(code="600001", name="已退市", market="SH", industry="白酒", delist_date=date(2020, 1, 1)),
+        ResearchReport(code="000568", status="done", mode="ai"),
+    ])
+    db.commit()
+    c = _client(db, _user(db, "a@x.com", True))
+    assert c.post("/admin/research", json={"codes": ["000858"], "mode": "data"}).json()[0]["ok"]
+
+    res = c.post("/admin/research/all", json={}).json()
+    assert res == {"queued": 1, "skipped": {"金融类暂不支持": 1, "已在队列中": 1, "已有大模型版研报": 1}}
+    assert c.get("/admin/research/queue").json() == {"queued": {"ai": 0, "data": 2}, "running": 0}
+
+    # 纯数据版今日已生成不挡大模型版
+    db.query(ResearchReport).filter_by(code="600519").update({"status": "done"})
+    db.commit()
+    assert c.post("/admin/research", json={"codes": ["600519"]}).json()[0]["ok"]
+    assert c.delete("/admin/research/queue", params={"mode": "data"}).json() == {"cancelled": 1}
+    assert c.get("/admin/research/queue").json()["queued"] == {"ai": 1, "data": 0}
+
+
+def test_queue_runs_ai_before_data(db, monkeypatch):
+    from app.jobs import research as research_job
+
+    db.add_all([ResearchReport(code="000001", status="queued", mode="data"),
+                ResearchReport(code="000002", status="queued", mode="ai")])
+    db.commit()
+    order: list[str] = []
+
+    def fake_run(_db, report):
+        order.append(report.code)
+        report.status = "done"
+        _db.commit()
+
+    monkeypatch.setattr(research_job, "SessionLocal", lambda: db)
+    monkeypatch.setattr(research_job, "run_report", fake_run)
+    monkeypatch.setattr(db, "close", lambda: None)
+    research_job.process_research_queue()
+    assert order == ["000002", "000001"]
+
+
+def test_source_breaker_pauses_after_streak(monkeypatch):
+    from app.services import research_data
+
+    monkeypatch.setattr(research_data, "_fail_streak", {})
+    monkeypatch.setattr(research_data, "_paused_until", {})
+    calls = []
+
+    def bad(_code):
+        calls.append(1)
+        raise ConnectionError("blocked")
+
+    now = datetime.now(timezone.utc)
+    for _ in range(research_data.FAIL_STREAK + 3):
+        records, err = research_data._call_source("news", bad, "600519", now)
+        assert records is None and err
+    assert len(calls) == research_data.FAIL_STREAK
+    assert "暂停调用" in err
+    # 冷却过后恢复调用
+    research_data._call_source("news", bad, "600519", now + research_data.COOLDOWN + timedelta(seconds=1))
+    assert len(calls) == research_data.FAIL_STREAK + 1
 
 
 # ---------------------------------------------------------------- 合同负债 / 同业对比 / 后续跟踪

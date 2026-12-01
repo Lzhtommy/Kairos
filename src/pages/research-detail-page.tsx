@@ -26,7 +26,9 @@ import {
   downloadResearchMarkdown,
   fetchResearch,
   fetchResearchHistory,
+  MODE_LABEL,
   type EventItem,
+  type HistoryPoint,
   type Fact,
   type KpiTable,
   type NewsItem,
@@ -104,7 +106,11 @@ function ReportView({ report }: { report: ResearchDetail }) {
     report.sources.find((s) => s.key === key)?.label ?? SOURCE_FALLBACK[key ?? ""] ?? key ?? "—"
 
   const summary = report.sections.find((s) => s.key === "summary")
-  const body = report.sections.filter((s) => s.key !== "summary")
+  const dataOnly = report.mode === "data"
+  // 纯数据版的风险提示章没有表格 / 列表可放（排雷项在头部已列出），整章省掉
+  const body = report.sections.filter(
+    (s) => s.key !== "summary" && !(dataOnly && s.key === "risks" && !s.md && !s.company_risks?.length),
+  )
   const toc = [...body.map((s) => ({ key: s.key, title: s.title })), { key: "appendix", title: "附录：规则与来源" }]
 
   return (
@@ -127,7 +133,7 @@ function ReportView({ report }: { report: ResearchDetail }) {
           <p className="mt-1 text-sm text-muted-foreground">
             {report.industry} · 报告期 {report.data_as_of ?? "—"}
             {isStale(report.data_as_of) && <span className="ml-1">（可能过期）</span>} · 生成于{" "}
-            {fmtDateTime(report.finished_at)} · 规则 {report.scoring_version}
+            {fmtDateTime(report.finished_at)} · 规则 {report.scoring_version} · {MODE_LABEL[report.mode]}
           </p>
         </div>
         <div className="flex items-center gap-2">
@@ -256,7 +262,7 @@ function ReportView({ report }: { report: ResearchDetail }) {
                   <TrackingList items={s.tracking} />
                 ) : s.md ? (
                   <Markdown>{s.md}</Markdown>
-                ) : (
+                ) : dataOnly ? null : (
                   <p className="text-sm text-muted-foreground italic">AI 解读不可用</p>
                 )}
                 <SectionWarning section={s} />
@@ -288,7 +294,7 @@ function VersionSelect({
   history,
 }: {
   report: ResearchDetail
-  history: { id: number; finished_at: string | null; total_score: number | null; grade: string | null }[]
+  history: HistoryPoint[]
 }) {
   const navigate = useNavigate()
   if (history.length < 2) return null
@@ -303,7 +309,8 @@ function VersionSelect({
           .reverse()
           .map((h) => (
             <SelectItem key={h.id} value={String(h.id)}>
-              {fmtDateTime(h.finished_at)} · {h.grade ?? "—"} · {h.total_score?.toFixed(1) ?? "—"}
+              {fmtDateTime(h.finished_at)} · {h.grade ?? "—"} · {h.total_score?.toFixed(1) ?? "—"} ·{" "}
+              {MODE_LABEL[h.mode ?? "ai"]}
             </SelectItem>
           ))}
       </SelectContent>
@@ -819,6 +826,9 @@ function Appendix({ report }: { report: ResearchDetail }) {
         </Table>
       </div>
       {report.llm_model && <p className="text-xs text-muted-foreground">文字解读模型：{report.llm_model}</p>}
+      {report.mode === "data" && (
+        <p className="text-xs text-muted-foreground">纯数据版：评分、表格与摘要均由程序按规则生成，未使用大模型。</p>
+      )}
     </div>
   )
 }

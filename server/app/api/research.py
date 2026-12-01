@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import re
+from collections import Counter
 from datetime import datetime, timedelta, timezone
+from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException, status
 from fastapi.responses import PlainTextResponse
 from pydantic import BaseModel, Field
+from sqlalchemy import delete as sql_delete
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
@@ -38,6 +41,7 @@ def _summary(r: ResearchReport) -> dict:
         "code": r.code,
         "name": r.name,
         "industry": r.industry,
+        "mode": r.mode,
         "grade": r.grade,
         "total_score": r.total_score,
         "coverage": r.coverage,
@@ -54,6 +58,7 @@ def _task(r: ResearchReport) -> dict:
         "id": r.id,
         "code": r.code,
         "name": r.name,
+        "mode": r.mode,
         "status": r.status,
         "progress": r.progress,
         "error": r.error,
@@ -95,7 +100,7 @@ def stock_history(code: str, db: Session = Depends(get_db)):
         .order_by(ResearchReport.id)
     ).scalars().all()
     return [
-        {"id": r.id, "total_score": r.total_score, "grade": r.grade, "data_as_of": r.data_as_of,
+        {"id": r.id, "mode": r.mode, "total_score": r.total_score, "grade": r.grade, "data_as_of": r.data_as_of,
          "scoring_version": r.scoring_version, "finished_at": _iso(r.finished_at)}
         for r in rows
     ]
@@ -141,8 +146,16 @@ def get_markdown(report_id: int, db: Session = Depends(get_db), user: User = Dep
 # ---------------------------------------------------------------- 管理
 
 
+Mode = Literal["ai", "data"]
+
+
 class GenerateIn(BaseModel):
     codes: list[str] = Field(min_length=1)
+    force: bool = False
+    mode: Mode = "ai"  # ai = 大模型版；data = 纯数据版（不调 LLM）
+
+
+class GenerateAllIn(BaseModel):
     force: bool = False
 
 
@@ -185,6 +198,7 @@ def generate(body: GenerateIn, db: Session = Depends(get_db), admin: User = Depe
             today = db.execute(
                 select(func.count()).select_from(ResearchReport).where(
                     ResearchReport.code == code,
+                    ResearchReport.mode == body.mode,
                     ResearchReport.status == "done",
                     ResearchReport.scoring_version == SCORING_VERSION,
                     ResearchReport.created_at >= day_start,
@@ -194,7 +208,7 @@ def generate(body: GenerateIn, db: Session = Depends(get_db), admin: User = Depe
                 results.append({"code": code, "name": info.name, "ok": False, "reason": "今日已生成，可勾选强制重新生成"})
                 continue
         r = ResearchReport(
-            code=code, name=info.name, industry=info.industry, status="queued",
+            code=code, name=info.name, industry=info.industry, status="queued", mode=body.mode,
             created_by=admin.id, scoring_version=SCORING_VERSION,
         )
         db.add(r)
@@ -202,6 +216,75 @@ def generate(body: GenerateIn, db: Session = Depends(get_db), admin: User = Depe
         results.append({"code": code, "name": info.name, "ok": True, "id": r.id})
     db.commit()
     return results
+
+
+@admin_router.post("/all")
+def generate_all(body: GenerateAllIn, db: Session = Depends(get_db), admin: User = Depends(require_admin)):
+    """全市场纯数据版：在市、非金融的全部股票各排一条 data 任务。
+
+    跳过：已在队列中的；今日已生成过纯数据版的（force 时不跳）；
+    已有大模型版研报的——研报库展示每只股票最新一份，纯数据版不覆盖已有的 AI 研报，需要时单只重新生成。
+    """
+    stocks = db.execute(select(StockInfo.code, StockInfo.name, StockInfo.industry).where(StockInfo.listed())).all()
+    active = set(db.execute(select(ResearchReport.code).where(ResearchReport.status.in_(ACTIVE))).scalars())
+    has_ai = set(db.execute(
+        select(ResearchReport.code).where(ResearchReport.status == "done", ResearchReport.mode == "ai")
+    ).scalars())
+    today: set[str] = set()
+    if not body.force:
+        today = set(db.execute(select(ResearchReport.code).where(
+            ResearchReport.mode == "data",
+            ResearchReport.status == "done",
+            ResearchReport.scoring_version == SCORING_VERSION,
+            ResearchReport.created_at >= _cst_day_start(),
+        )).scalars())
+
+    skipped: Counter[str] = Counter()
+    queued = 0
+    for code, name, industry in sorted(stocks):
+        if is_financial(industry):
+            skipped["金融类暂不支持"] += 1
+        elif code in active:
+            skipped["已在队列中"] += 1
+        elif code in has_ai:
+            skipped["已有大模型版研报"] += 1
+        elif code in today:
+            skipped["今日已生成"] += 1
+        else:
+            db.add(ResearchReport(
+                code=code, name=name, industry=industry, status="queued", mode="data",
+                created_by=admin.id, scoring_version=SCORING_VERSION,
+            ))
+            queued += 1
+    db.commit()
+    return {"queued": queued, "skipped": dict(skipped)}
+
+
+@admin_router.get("/queue")
+def queue_stats(db: Session = Depends(get_db)):
+    """队列计数（任务列表只返回最近若干条，全市场批量时靠这个看总量）。"""
+    rows = db.execute(
+        select(ResearchReport.status, ResearchReport.mode, func.count())
+        .where(ResearchReport.status.in_(ACTIVE))
+        .group_by(ResearchReport.status, ResearchReport.mode)
+    ).all()
+    out = {"queued": {"ai": 0, "data": 0}, "running": 0}
+    for st, mode, n in rows:
+        if st == "running":
+            out["running"] += n
+        else:
+            out["queued"][mode] = out["queued"].get(mode, 0) + n
+    return out
+
+
+@admin_router.delete("/queue")
+def cancel_queued(mode: Mode, db: Session = Depends(get_db)):
+    """撤销某一模式下全部排队中（未开始）的任务；运行中的不动。"""
+    n = db.execute(
+        sql_delete(ResearchReport).where(ResearchReport.status == "queued", ResearchReport.mode == mode)
+    ).rowcount
+    db.commit()
+    return {"cancelled": n}
 
 
 @admin_router.get("/tasks")

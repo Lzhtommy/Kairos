@@ -1,6 +1,9 @@
 import { api, getToken, API_BASE_URL } from "@/api/client"
 
 export type Grade = "A" | "B" | "C" | "D"
+/** ai = 大模型撰写正文 + 定期报告深读；data = 纯数据版（评分 / 表格 / 规则摘要） */
+export type ResearchMode = "ai" | "data"
+export const MODE_LABEL: Record<ResearchMode, string> = { ai: "大模型版", data: "纯数据版" }
 
 export const DIM_ORDER = [
   "profitability",
@@ -19,6 +22,7 @@ export type ResearchSummary = {
   code: string
   name: string
   industry: string
+  mode: ResearchMode
   grade: Grade | null
   total_score: number | null
   coverage: number | null
@@ -143,6 +147,7 @@ export type ResearchDetail = ResearchSummary & {
 
 export type HistoryPoint = {
   id: number
+  mode: ResearchMode
   total_score: number | null
   grade: Grade | null
   data_as_of: string | null
@@ -154,6 +159,7 @@ export type ResearchTask = {
   id: number
   code: string
   name: string
+  mode: ResearchMode
   status: "queued" | "running" | "done" | "failed"
   progress: string
   error: string | null
@@ -183,8 +189,17 @@ export async function downloadResearchMarkdown(id: number, filename: string) {
   URL.revokeObjectURL(url)
 }
 
-export const generateResearch = (codes: string[], force: boolean) =>
-  api<GenerateResult[]>("/admin/research", { method: "POST", body: { codes, force } })
+export type GenerateAllResult = { queued: number; skipped: Record<string, number> }
+export type QueueStats = { queued: Record<ResearchMode, number>; running: number }
+
+export const generateResearch = (codes: string[], force: boolean, mode: ResearchMode) =>
+  api<GenerateResult[]>("/admin/research", { method: "POST", body: { codes, force, mode } })
+/** 全市场纯数据版 */
+export const generateAllResearch = (force: boolean) =>
+  api<GenerateAllResult>("/admin/research/all", { method: "POST", body: { force } })
+export const fetchResearchQueue = () => api<QueueStats>("/admin/research/queue")
+export const cancelResearchQueue = (mode: ResearchMode) =>
+  api<{ cancelled: number }>(`/admin/research/queue?mode=${mode}`, { method: "DELETE" })
 export const fetchResearchTasks = () => api<ResearchTask[]>("/admin/research/tasks")
 export const retryResearch = (id: number) =>
   api<ResearchTask>(`/admin/research/${id}/retry`, { method: "POST" })

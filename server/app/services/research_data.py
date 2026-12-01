@@ -96,8 +96,41 @@ SOURCES: dict[str, tuple[str, Callable[[str], Any], int]] = {
 }
 
 
-def fetch_all(db: Session, code: str, progress: Callable[[str], None] | None = None) -> tuple[dict, list]:
-    """抓全部源。返回 (raw: {source: records|None}, sources: [{key,label,fetched_at,status,error?}])。"""
+# 熔断：某个源连续失败 FAIL_STREAK 次（如东财整体封锁）就暂停调用 COOLDOWN，
+# 免得全市场批量时每只股票都在它身上耗满 CALL_TIMEOUT
+FAIL_STREAK = 5
+COOLDOWN = timedelta(minutes=30)
+_fail_streak: dict[str, int] = {}
+_paused_until: dict[str, datetime] = {}
+
+
+def _call_source(key: str, fn: Callable[[str], Any], code: str, now: datetime) -> tuple[list[dict] | None, str | None]:
+    until = _paused_until.get(key)
+    if until and now < until:
+        return None, f"近期连续失败，暂停调用至 {(until + timedelta(hours=8)).strftime('%H:%M')}"
+    try:
+        records, err = _records(_pool.submit(fn, code).result(timeout=CALL_TIMEOUT)), None
+    except FutureTimeout:
+        records, err = None, f"超时（>{CALL_TIMEOUT}s）"
+    except Exception as exc:  # noqa: BLE001 — 单源失败不中断
+        records, err = None, f"{type(exc).__name__}: {str(exc)[:120]}"
+    if records is not None:
+        _fail_streak[key] = 0
+        _paused_until.pop(key, None)
+    else:
+        _fail_streak[key] = _fail_streak.get(key, 0) + 1
+        if _fail_streak[key] >= FAIL_STREAK:
+            _paused_until[key], _fail_streak[key] = now + COOLDOWN, 0
+            logger.warning("Research source %s failed %d times in a row, paused for %s", key, FAIL_STREAK, COOLDOWN)
+    return records, err
+
+
+def fetch_all(
+    db: Session, code: str, progress: Callable[[str], None] | None = None, write_cache: bool = True
+) -> tuple[dict, list]:
+    """抓全部源。返回 (raw: {source: records|None}, sources: [{key,label,fetched_at,status,error?}])。
+
+    write_cache=False：只读已有缓存，新抓的数据不落库（纯数据版全市场批量用）。"""
     raw: dict[str, list[dict] | None] = {}
     sources: list[dict] = []
     now = datetime.now(timezone.utc)
@@ -110,19 +143,14 @@ def fetch_all(db: Session, code: str, progress: Callable[[str], None] | None = N
             raw[key] = cached.payload
             sources.append({"key": key, "label": label, "fetched_at": cached_at.isoformat(), "status": "cache"})
             continue
-        try:
-            df = _pool.submit(fn, code).result(timeout=CALL_TIMEOUT)
-            records = _records(df)
-        except FutureTimeout:
-            records, err = None, f"超时（>{CALL_TIMEOUT}s）"
-        except Exception as exc:  # noqa: BLE001 — 单源失败不中断
-            records, err = None, f"{type(exc).__name__}: {str(exc)[:120]}"
+        records, err = _call_source(key, fn, code, now)
         if records is not None:
-            if cached:
-                cached.payload, cached.fetched_at = records, now
-            else:
-                db.add(ResearchRawCache(source=key, code=code, payload=records, fetched_at=now))
-            db.commit()
+            if write_cache:
+                if cached:
+                    cached.payload, cached.fetched_at = records, now
+                else:
+                    db.add(ResearchRawCache(source=key, code=code, payload=records, fetched_at=now))
+                db.commit()
             raw[key] = records
             sources.append({"key": key, "label": label, "fetched_at": now.isoformat(), "status": "ok"})
         elif cached:
