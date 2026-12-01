@@ -939,3 +939,26 @@ def test_strip_leading_section_title():
     assert _strip_heading("**风险提示**\n\n- **增长动能趋弱。** 正文") == "- **增长动能趋弱。** 正文"
     assert _strip_heading("## 风险提示\n正文") == "正文"
     assert _strip_heading("- **增长动能趋弱。** 正文") == "- **增长动能趋弱。** 正文"
+
+
+def test_inst_reports_zero_coverage_is_empty_not_failure(monkeypatch):
+    from types import SimpleNamespace
+
+    from app.services import research_data
+
+    def no_reports(symbol):
+        raise KeyError("infoCode")
+
+    def broken(symbol):
+        raise KeyError("TotalPage")
+
+    monkeypatch.setattr(research_data, "_fail_streak", {})
+    monkeypatch.setattr(research_data, "_paused_until", {})
+    now = datetime.now(timezone.utc)
+    monkeypatch.setattr(research_data, "_ak", lambda: SimpleNamespace(stock_research_report_em=no_reports))
+    assert research_data._call_source("reports", research_data._inst_reports, "000668", now) == ([], None)
+    assert research_data._fail_streak["reports"] == 0
+
+    monkeypatch.setattr(research_data, "_ak", lambda: SimpleNamespace(stock_research_report_em=broken))
+    records, err = research_data._call_source("reports", research_data._inst_reports, "000668", now)
+    assert records is None and "TotalPage" in err

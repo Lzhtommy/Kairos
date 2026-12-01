@@ -41,7 +41,20 @@ def _ak():
     return ak
 
 
+def _inst_reports(code: str) -> Any:
+    # 没有任何研报的股票（小市值常见）东财返回空列表，akshare 在空表上取 infoCode 列抛 KeyError。
+    # 这是「零覆盖」而不是源失败：按空结果处理，否则会被当成失败，还会累计熔断把整个源停掉。
+    try:
+        return _ak().stock_research_report_em(symbol=code)
+    except KeyError as exc:
+        if exc.args == ("infoCode",):
+            return []
+        raise
+
+
 def _records(df: Any) -> list[dict]:
+    if isinstance(df, list):
+        return df
     # 经 pandas 自带 JSON 序列化：NaN → null、时间戳 → ISO 字符串，结果可直接进 JSON 列
     return json.loads(df.to_json(orient="records", force_ascii=False, date_format="iso"))
 
@@ -92,7 +105,7 @@ SOURCES: dict[str, tuple[str, Callable[[str], Any], int]] = {
         24,
     ),
     "news": ("东方财富·个股新闻", lambda c: _ak().stock_news_em(symbol=c), 6),
-    "reports": ("东方财富·机构研报", lambda c: _ak().stock_research_report_em(symbol=c), 24),
+    "reports": ("东方财富·机构研报", _inst_reports, 24),
 }
 
 
