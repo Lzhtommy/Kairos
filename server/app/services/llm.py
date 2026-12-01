@@ -173,10 +173,24 @@ def _anthropic_text(body: dict) -> str:
 # ---------------------------------------------------------------- 公共入口
 
 
+def _cache_hit(usage: dict) -> int:
+    """输入里命中前缀缓存的 token 数：DeepSeek 是 prompt_cache_hit_tokens，OpenAI 兼容口径在 prompt_tokens_details，
+    Anthropic 是 cache_read_input_tokens。"""
+    return int(
+        usage.get("prompt_cache_hit_tokens")
+        or (usage.get("prompt_tokens_details") or {}).get("cached_tokens")
+        or usage.get("cache_read_input_tokens")
+        or 0
+    )
+
+
 def chat_json(
-    messages: list[dict[str, str]], *, max_tokens: int = 1024, temperature: float = 0, timeout: float = 60
+    messages: list[dict[str, str]], *, max_tokens: int = 1024, temperature: float = 0, timeout: float = 60,
+    usage_out: dict[str, int] | None = None,
 ) -> tuple[dict[str, Any], int]:
-    """同步调用，返回 (解析后的 JSON, 消耗 token 数)。网络 / HTTP / 解析错误原样抛出。"""
+    """同步调用，返回 (解析后的 JSON, 消耗 token 数)。网络 / HTTP / 解析错误原样抛出。
+
+    usage_out：传入 dict 时填入 {"input", "output", "cache_hit"}，给需要核算成本的调用方记日志。"""
     cfg = _require()
     if cfg.kind == "anthropic":
         req = _anthropic_request(cfg, messages, max_tokens, json_mode=True, stream=False)
@@ -185,12 +199,21 @@ def chat_json(
         body = r.json()
         usage = body.get("usage") or {}
         tokens = int(usage.get("input_tokens") or 0) + int(usage.get("output_tokens") or 0)
+        if usage_out is not None:  # Anthropic 的 input_tokens 不含缓存读写部分，这里补全为总输入
+            usage_out.update(
+                input=int(usage.get("input_tokens") or 0) + int(usage.get("cache_read_input_tokens") or 0)
+                + int(usage.get("cache_creation_input_tokens") or 0),
+                output=int(usage.get("output_tokens") or 0), cache_hit=_cache_hit(usage))
         return parse_json(_anthropic_text(body)), tokens
     req = _openai_request(cfg, messages, max_tokens, temperature, json_mode=True, stream=False)
     r = httpx.post(**req, timeout=timeout)
     r.raise_for_status()
     body = r.json()
-    tokens = int((body.get("usage") or {}).get("total_tokens") or 0)
+    usage = body.get("usage") or {}
+    tokens = int(usage.get("total_tokens") or 0)
+    if usage_out is not None:
+        usage_out.update(input=int(usage.get("prompt_tokens") or 0), output=int(usage.get("completion_tokens") or 0),
+                         cache_hit=_cache_hit(usage))
     return parse_json(body["choices"][0]["message"]["content"]), tokens
 
 

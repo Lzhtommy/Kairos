@@ -103,8 +103,11 @@ def analyze_batch(events: list[dict], sector_names: list[str], stocks: dict[str,
         t = datetime.fromisoformat(e["pub_at"].replace("Z", "+00:00")).astimezone(CST)
         lines.append(f"{i}. [{t:%m-%d %a %H:%M} 北京时间] {_text(e)}")
     prompt = _PROMPT.format(sectors="、".join(sector_names), lines="\n".join(lines))
-    payload, tokens = llm.chat_json([{"role": "user", "content": prompt}], max_tokens=4096, timeout=90)
-    logger.info("news analyze: %d events, %d tokens", len(events), tokens)
+    usage: dict[str, int] = {}
+    payload, tokens = llm.chat_json([{"role": "user", "content": prompt}], max_tokens=4096, timeout=90,
+                                    usage_out=usage)
+    logger.info("news analyze: %d events, %d tokens (input %s, cache hit %s, output %s)", len(events), tokens,
+                usage.get("input"), usage.get("cache_hit"), usage.get("output"))
 
     names = set(sector_names)
     out: dict[int, dict] = {}

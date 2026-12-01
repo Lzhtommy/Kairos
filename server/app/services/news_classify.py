@@ -1,6 +1,10 @@
 """快讯事件 LLM 标注：分类 + 1-5 重要度 + 相关申万一级行业。
 
-每分钟一轮：取近 24 小时还没标注的事件（只看事件首条），新的优先，每批 30 个，一轮最多 4 批。
+每分钟检查一次：取近 24 小时还没标注的事件（只看事件首条），新的优先，每批 30 个，一轮最多 4 批。
+攒批：待标注的不到 MIN_PENDING 条、且最早一条等了不到 MAX_WAIT 就先不调。每次调用的固定开销
+（规则说明 + 行业名单 + 已有事件候选）约 2000 tokens，快讯本身每条只有几十 token；
+2026-12-01 用近 7 天真实到达时间模拟：每分钟一调约 940 次 / 天，攒 10 条或等 3 分钟约 330 次，
+token 降约六成，4 分以上要闻标注延迟 p90 约 200 秒（推送观察窗口 30 分钟）。
 整批调用失败就什么都不写，下一轮重试；模型漏掉的事件写一行空标注，不再重试
 （前端对空标注按源标记规则兜底）。
 
@@ -24,7 +28,7 @@ from sqlalchemy.orm import Session
 from app.models.news import NewsEvent, NewsItem
 from app.models.sector import SectorInfo
 from app.services import llm
-from app.services.news import _build_event, _iso, _load
+from app.services.news import _build_event, _iso, _load, _utc
 
 logger = logging.getLogger("kairos.news")
 
@@ -32,12 +36,14 @@ CATEGORIES = ["宏观数据", "央行货币", "国内政策", "A股盘面", "公
               "其他"]
 BATCH = 30
 MAX_BATCHES = 4
+MIN_PENDING = 10
+MAX_WAIT = timedelta(minutes=3)
 LOOKBACK = timedelta(hours=24)
 TEXT_CHARS = 160
 MAX_SECTORS = 3
 THREAD_WINDOW = timedelta(minutes=60)  # 父事件最早可以比本条早多久
-MAX_ANCHORS = 40
-ANCHOR_CHARS = 60
+MAX_ANCHORS = 20  # 一小时内 3 分以上的根事件几乎总能凑满，候选占提示词近四成；判断同一件事看标题前半句就够
+ANCHOR_CHARS = 40
 
 _RUBRIC = """分类（必须从下列中选一个）：
 - 宏观数据：经济数据发布与预告（GDP、CPI、PMI、就业、贸易、社融等，国内外都算）
@@ -80,15 +86,16 @@ p 填那一条（已有事件填 "A编号"，本批填数字编号），否则�
 
 
 
-def _pending(db: Session, now: datetime) -> list[int]:
+def _pending(db: Session, now: datetime) -> list[tuple[int, datetime]]:
+    """[(event_id, 首条入库时间)]，新的在前。"""
     head = NewsItem.id == NewsItem.event_id
     done = exists().where(NewsEvent.event_id == NewsItem.event_id)
-    return list(db.scalars(
-        select(NewsItem.event_id)
+    return [(i, _utc(t)) for i, t in db.execute(
+        select(NewsItem.event_id, NewsItem.seen_at)
         .where(head, NewsItem.seen_at >= now - LOOKBACK, ~done)
         .order_by(NewsItem.event_id.desc())
         .limit(BATCH * MAX_BATCHES)
-    ))
+    )]
 
 
 def _anchors(db: Session, batch: list[dict]) -> list[tuple[int, str]]:
@@ -151,8 +158,11 @@ def classify_batch(events: list[dict], sector_names: list[str],
         "每条快讯都要有。\n\n"
         f"{anchor_part}快讯（按时间先后）：\n" + "\n".join(lines)
     )
-    payload, tokens = llm.chat_json([{"role": "user", "content": prompt}], max_tokens=4096, timeout=90)
-    logger.info("news classify: %d events, %d tokens", len(events), tokens)
+    usage: dict[str, int] = {}
+    payload, tokens = llm.chat_json([{"role": "user", "content": prompt}], max_tokens=4096, timeout=90,
+                                    usage_out=usage)
+    logger.info("news classify: %d events, %d tokens (input %s, cache hit %s, output %s)", len(events), tokens,
+                usage.get("input"), usage.get("cache_hit"), usage.get("output"))
 
     names = set(sector_names)
     out: dict[int, dict] = {}
@@ -196,9 +206,12 @@ def classify_pending(db: Session, now: datetime | None = None) -> int:
     if not llm.enabled():
         return 0
     now = now or datetime.now(timezone.utc)
-    ids = _pending(db, now)
-    if not ids:
+    pending = _pending(db, now)
+    if not pending:
         return 0
+    if len(pending) < MIN_PENDING and now - min(t for _, t in pending) < MAX_WAIT:
+        return 0  # 攒批，见模块说明
+    ids = [i for i, _ in pending]
     groups, _ = _load(db, ids)
     events = [_build_event(groups[i]) for i in ids if i in groups]  # 新的优先进批
     sector_names = list(db.scalars(select(SectorInfo.name).order_by(SectorInfo.code)))

@@ -316,7 +316,24 @@ def _fake_llm(monkeypatch, reply):
     monkeypatch.setattr(news_classify.llm, "enabled", lambda: True)
     monkeypatch.setattr(news_classify.llm, "model_name", lambda: "fake")
     monkeypatch.setattr(news_classify.llm, "chat_json", chat_json)
+    monkeypatch.setattr(news_classify, "MIN_PENDING", 1)  # 攒批另测（test_classify_waits_for_batch）
     return calls
+
+
+def test_classify_waits_for_batch(db, monkeypatch):
+    _seed(db)  # 4 个事件，T0+2min 入库
+    calls = _fake_llm(monkeypatch, {"items": []})
+    monkeypatch.setattr(news_classify, "MIN_PENDING", 10)
+    assert news_classify.classify_pending(db, T0 + timedelta(minutes=4)) == 0 and calls == []  # 不够 10 条、才等 2 分钟
+    monkeypatch.setattr(news_classify, "MIN_PENDING", 4)
+    assert news_classify.classify_pending(db, T0 + timedelta(minutes=4)) == 4 and len(calls) == 1  # 凑够条数立即调
+
+
+def test_classify_flushes_after_max_wait(db, monkeypatch):
+    _seed(db)
+    calls = _fake_llm(monkeypatch, {"items": []})
+    monkeypatch.setattr(news_classify, "MIN_PENDING", 10)
+    assert news_classify.classify_pending(db, T0 + timedelta(minutes=5)) == 4 and len(calls) == 1  # 最早一条等满 3 分钟
 
 
 def test_classify_pending_writes_sanitized_rows_and_skips_done(db, monkeypatch):

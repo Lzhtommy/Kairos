@@ -63,6 +63,21 @@ def test_legacy_deepseek_request(monkeypatch):
     assert req["json"]["response_format"] == {"type": "json_object"}
 
 
+def test_usage_out_reports_cache_hits(monkeypatch):
+    monkeypatch.setattr(settings, "ai_provider", "auto")
+    monkeypatch.setattr(settings, "deepseek_api_key", "k")
+    capture_post(monkeypatch, {"choices": [{"message": {"content": "{}"}}], "usage": {
+        "prompt_tokens": 2000, "completion_tokens": 100, "total_tokens": 2100, "prompt_cache_hit_tokens": 1280}})
+    usage: dict = {}
+    assert llm.chat_json([{"role": "user", "content": "JSON"}], usage_out=usage)[1] == 2100
+    assert usage == {"input": 2000, "output": 100, "cache_hit": 1280}
+    # OpenAI 口径
+    capture_post(monkeypatch, {"choices": [{"message": {"content": "{}"}}], "usage": {
+        "prompt_tokens": 10, "completion_tokens": 1, "total_tokens": 11, "prompt_tokens_details": {"cached_tokens": 8}}})
+    llm.chat_json([{"role": "user", "content": "JSON"}], usage_out=usage)
+    assert usage["cache_hit"] == 8
+
+
 def test_openai_compatible_needs_model_and_extra_body_overrides(monkeypatch):
     monkeypatch.setattr(settings, "ai_provider", "openai")
     monkeypatch.setattr(settings, "llm_api_key", "k")
