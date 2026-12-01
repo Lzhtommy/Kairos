@@ -526,3 +526,26 @@ def test_web_search_quota(db, monkeypatch):
     ctx = _ctx(db, acct)
     outs = [tools.execute(ctx, "web_search", {"query": "q"}) for _ in range(tools.WEB_SEARCH_QUOTA + 1)]
     assert '"title":"t"' in outs[0] and "已用完" in outs[-1]
+
+
+def test_agent_api_admin_only(db):
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from app.api.agent import router
+    from app.core.db import get_db
+    from app.core.security import get_current_user
+    from app.models.user import User
+
+    def client(is_admin: bool) -> TestClient:
+        u = User(username=f"u{int(is_admin)}", email=f"u{int(is_admin)}@x.com", password_hash="x", is_admin=is_admin)
+        db.add(u)
+        db.commit()
+        app = FastAPI()
+        app.include_router(router)
+        app.dependency_overrides[get_db] = lambda: db
+        app.dependency_overrides[get_current_user] = lambda: u
+        return TestClient(app)
+
+    assert client(False).get("/agent/accounts").status_code == 403
+    assert client(True).get("/agent/accounts").status_code == 200

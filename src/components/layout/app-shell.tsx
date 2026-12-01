@@ -38,7 +38,7 @@ const NAV_ITEMS = [
   { to: "/app/data", label: "数据", icon: Database },
   { to: "/app/research", label: "研报", icon: FileText },
   { to: "/app/backtest", label: "回测", icon: ChartBar },
-  { to: "/app/agent", label: "AI 操盘", icon: Robot },
+  { to: "/app/agent", label: "AI 操盘", icon: Robot, adminOnly: true },
   { to: "/app/settings", label: "设置", icon: GearSix },
   { to: "/app/users", label: "用户管理", icon: UsersThree, adminOnly: true },
 ]

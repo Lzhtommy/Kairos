@@ -1,5 +1,5 @@
-"""AI 操盘手 API：登录用户只读围观（持仓、净值、订单、决策日志、经验库、手册版本）；
-建账户 / 启停 / 手动运行 / 删除仅管理员。"""
+"""AI 操盘手 API：仅管理员可见（持仓、净值、订单、决策日志、经验库、手册版本），
+建账户 / 启停 / 手动运行 / 删除也仅管理员。普通用户不开放。"""
 
 from __future__ import annotations
 
@@ -12,7 +12,7 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.core.db import SessionLocal, get_db
-from app.core.security import get_current_user, require_admin
+from app.core.security import require_admin
 from app.models.agent import (AgentAccount, AgentEquity, AgentMemory, AgentOrder, AgentPlaybook,
                               AgentPosition, AgentSession)
 from app.models.user import User
@@ -21,7 +21,7 @@ from app.services import agent_broker as broker
 from app.services import agent_tools as tools
 from app.services import llm
 
-router = APIRouter(prefix="/agent", tags=["agent"], dependencies=[Depends(get_current_user)])
+router = APIRouter(prefix="/agent", tags=["agent"], dependencies=[Depends(require_admin)])
 admin_router = APIRouter(prefix="/admin/agent", tags=["admin"], dependencies=[Depends(require_admin)])
 
 
