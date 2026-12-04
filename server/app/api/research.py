@@ -35,7 +35,8 @@ def _iso(dt: datetime | None) -> str | None:
     return (dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)).isoformat()
 
 
-def _summary(r: ResearchReport) -> dict:
+def _summary(r) -> dict:
+    """r 可以是 ORM 对象，也可以是只查了 _SUMMARY_COLS 的行。"""
     return {
         "id": r.id,
         "code": r.code,
@@ -53,7 +54,8 @@ def _summary(r: ResearchReport) -> dict:
     }
 
 
-def _task(r: ResearchReport) -> dict:
+def _task(r) -> dict:
+    """r 可以是 ORM 对象，也可以是只查了 _TASK_COLS 的行。"""
     return {
         "id": r.id,
         "code": r.code,
@@ -72,15 +74,30 @@ def _task(r: ResearchReport) -> dict:
 # ---------------------------------------------------------------- 只读
 
 
+# 列表 / 任务表只取这些列。facts / sections / content_md 每份几十 KB，全市场五千多份合计两百多 MB，
+# 整行 ORM 加载会把 API 进程撑到 OOM（2026-12 线上实际发生过），所以列表类接口一律按列查。
+_SUMMARY_COLS = (
+    ResearchReport.id, ResearchReport.code, ResearchReport.name, ResearchReport.industry, ResearchReport.mode,
+    ResearchReport.grade, ResearchReport.total_score, ResearchReport.coverage, ResearchReport.sub_scores,
+    ResearchReport.red_flags, ResearchReport.data_as_of, ResearchReport.scoring_version, ResearchReport.finished_at,
+)
+_TASK_COLS = (
+    ResearchReport.id, ResearchReport.code, ResearchReport.name, ResearchReport.mode, ResearchReport.status,
+    ResearchReport.progress, ResearchReport.error, ResearchReport.grade, ResearchReport.total_score,
+    ResearchReport.created_at, ResearchReport.finished_at,
+)
+
+
 @router.get("")
 def list_reports(db: Session = Depends(get_db)):
     """每只股票的当前报告（最新一条 done）。"""
     latest_ids = (
         select(func.max(ResearchReport.id)).where(ResearchReport.status == "done").group_by(ResearchReport.code)
     )
-    rows = db.execute(select(ResearchReport).where(ResearchReport.id.in_(latest_ids))).scalars().all()
     updating = set(db.execute(select(ResearchReport.code).where(ResearchReport.status.in_(ACTIVE))).scalars())
-    items = [_summary(r) | {"updating": r.code in updating} for r in rows]
+    # 逐行迭代、不 .all()：sub_scores 解析完立刻压成摘要，不让五千份完整评分明细同时留在内存里
+    result = db.execute(select(*_SUMMARY_COLS).where(ResearchReport.id.in_(latest_ids)))
+    items = [_summary(r) | {"updating": r.code in updating} for r in result]
     items.sort(key=lambda x: x["total_score"] if x["total_score"] is not None else -1, reverse=True)
     return items
 
@@ -95,10 +112,13 @@ def _get_visible(db: Session, report_id: int, user: User) -> ResearchReport:
 @router.get("/stock/{code}/history")
 def stock_history(code: str, db: Session = Depends(get_db)):
     rows = db.execute(
-        select(ResearchReport)
+        select(
+            ResearchReport.id, ResearchReport.mode, ResearchReport.total_score, ResearchReport.grade,
+            ResearchReport.data_as_of, ResearchReport.scoring_version, ResearchReport.finished_at,
+        )
         .where(ResearchReport.code == code, ResearchReport.status == "done")
         .order_by(ResearchReport.id)
-    ).scalars().all()
+    ).all()
     return [
         {"id": r.id, "mode": r.mode, "total_score": r.total_score, "grade": r.grade, "data_as_of": r.data_as_of,
          "scoring_version": r.scoring_version, "finished_at": _iso(r.finished_at)}
@@ -290,8 +310,8 @@ def cancel_queued(mode: Mode, db: Session = Depends(get_db)):
 @admin_router.get("/tasks")
 def list_tasks(limit: int = 100, db: Session = Depends(get_db)):
     rows = db.execute(
-        select(ResearchReport).order_by(ResearchReport.id.desc()).limit(max(1, min(limit, 500)))
-    ).scalars().all()
+        select(*_TASK_COLS).order_by(ResearchReport.id.desc()).limit(max(1, min(limit, 500)))
+    ).all()
     return [_task(r) for r in rows]
 
 
