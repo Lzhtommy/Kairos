@@ -2,7 +2,7 @@ import { useMemo, useState } from "react"
 import { Link, useNavigate } from "react-router-dom"
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
 import { toast } from "sonner"
-import { ArrowClockwise, MagnifyingGlass, Plus, Trash, Warning } from "@phosphor-icons/react"
+import { ArrowClockwise, DownloadSimple, MagnifyingGlass, Plus, Trash, Warning } from "@phosphor-icons/react"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
@@ -50,6 +50,7 @@ import {
 } from "@/api/research"
 import { GradeBadge, MiniDims } from "@/components/research/research-ui"
 import { TablePager, usePagedRows } from "@/components/ui/table-pager"
+import { exportResearchXlsx } from "@/lib/research-export"
 import { fmtDate, fmtDateTime, isStale } from "@/lib/research-format"
 import { useAuth } from "@/lib/auth"
 import { cn } from "@/lib/utils"
@@ -155,6 +156,12 @@ function Library({ isAdmin, onGenerate }: { isAdmin: boolean; onGenerate: () => 
       (mode === "all" || i.mode === mode),
   )
   const { pageRows, pager } = usePagedRows(rows, `${q}|${industry}|${grade}|${flaggedOnly}|${mode}`)
+  // 导出的是当前筛选下的全部行（不只当前页）
+  const exportXlsx = useMutation({
+    mutationFn: () => exportResearchXlsx(rows),
+    onSuccess: () => toast.success(`已导出 ${rows.length} 只`),
+    onError: (e) => toast.error(e instanceof Error ? e.message : "导出失败"),
+  })
 
   if (listQ.isLoading) return <div className="py-10 text-sm text-muted-foreground">加载中…</div>
 
@@ -227,6 +234,15 @@ function Library({ isAdmin, onGenerate }: { isAdmin: boolean; onGenerate: () => 
           只看有排雷
         </label>
         <span className="ml-auto text-xs text-muted-foreground">按总分排序 · {rows.length} 只</span>
+        <Button
+          variant="outline"
+          size="sm"
+          disabled={rows.length === 0 || exportXlsx.isPending}
+          onClick={() => exportXlsx.mutate()}
+        >
+          <DownloadSimple className="size-4" />
+          {exportXlsx.isPending ? "导出中…" : "导出 Excel"}
+        </Button>
       </div>
 
       <section className="rounded-lg border border-border">
